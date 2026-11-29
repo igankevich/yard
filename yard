@@ -15,18 +15,19 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import urllib.request
 from argparse import ArgumentParser, Namespace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from re import Pattern
-from tarfile import TarFile
+from tarfile import TarFile, TarInfo
 from types import SimpleNamespace
+from typing import Any, Iterable, Self
 from urllib.request import Request
-
-REPO_FILE_NAME = "yard.jsonl"
 
 
 class Error(Exception):
@@ -34,7 +35,9 @@ class Error(Exception):
 
 
 # https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
-WINDOWS_RESERVED_FILE_PREFIXES = ["con", "prn", "aux", "nul", "com", "lpt"]
+# We omit "com" and "lpt" here because these crates exist
+# despite the fact that those are reserved file names on Windows...
+WINDOWS_RESERVED_FILE_PREFIXES = ["aux", "con", "nul", "prn"]
 
 # https://doc.rust-lang.org/reference/keywords.html
 # fmt: off
@@ -53,8 +56,8 @@ RUST_KEYWORDS = [
 
 def is_reserved_name(name: str) -> bool:
     def is_windows_reserved_file_name(name: str) -> bool:
-        name_lower = name.lower()
-        return any(name_lower.startswith(p) for p in WINDOWS_RESERVED_FILE_PREFIXES)
+        stem = Path(name.lower()).stem
+        return any(stem == p for p in WINDOWS_RESERVED_FILE_PREFIXES)
 
     def is_rust_keyword(name: str) -> bool:
         return any(name == keyword for keyword in RUST_KEYWORDS)
@@ -93,178 +96,32 @@ class CrateSpec:
             s += self.checksum
         return s
 
-    def __lt__(self, other) -> bool:
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, CrateSpec):
+            return False
         return self.__str__() < other.__str__()
 
-
-def parse_crate_spec(spec: str) -> CrateSpec:
-    parts = [part.strip() for part in spec.split("@", 1)]
-    if any(len(part) == 0 for part in parts):
-        raise Error(
-            f"Invalid crate spec: {colorize(spec, Syntax.NAME)}; "
-            f"expected {colorize('NAME[@VERSION_OR_HASH]', Syntax.NAME)}"
-        )
-    if len(parts) == 2:
-        name = parts[0]
-        if is_sha256(parts[1]):
-            checksum = parts[1]
-            version = None
+    @classmethod
+    def from_str(cls, spec: str) -> Self:
+        parts = [part.strip() for part in spec.split("@", 1)]
+        if any(len(part) == 0 for part in parts):
+            raise Error(
+                f"Invalid crate spec: {colorize(spec, Syntax.NAME)}; "
+                f"expected {colorize('NAME[@VERSION_OR_HASH]', Syntax.NAME)}"
+            )
+        if len(parts) == 2:
+            name = parts[0]
+            if is_sha256(parts[1]):
+                checksum = parts[1]
+                version = None
+            else:
+                version = parts[1]
+                checksum = None
         else:
-            version = parts[1]
+            name = spec
+            version = None
             checksum = None
-    else:
-        name = spec
-        version = None
-        checksum = None
-    return CrateSpec(name, version, checksum)
-
-
-is_valid_binary_name = is_valid_crate_name
-
-
-def is_valid_binary_variant(variant: str | None) -> bool:
-    @cache
-    def binary_variant_regex() -> Pattern[str]:
-        return re.compile("[a-zA-Z0-9_-]{1,64}")
-
-    if variant is None:
-        return True
-    return binary_variant_regex().fullmatch(variant) is not None
-
-
-class BinarySpec:
-    name: str
-    variant: str | None
-
-    def __init__(self, name: str, variant: str | None) -> None:
-        if not is_valid_binary_name(name):
-            raise Error(f"Invalid binary name {colorize(name, Syntax.NAME)}")
-        if not is_valid_binary_variant(variant):
-            raise Error(f"Invalid binary variant {colorize(variant, Syntax.NAME)}")
-        self.name = name
-        self.variant = variant
-
-    def __str__(self) -> str:
-        s = self.name
-        if self.variant is not None:
-            s += ":"
-            s += self.variant
-        return s
-
-    def __repr__(self) -> str:
-        return self.__str__()
-
-    def __hash__(self) -> int:
-        return hash((self.name, self.variant))
-
-    def __eq__(self, other) -> bool:
-        return (self.name, self.variant) == (other.name, other.variant)
-
-    def __lt__(self, other) -> bool:
-        return self.__str__() < other.__str__()
-
-
-def parse_binary_spec(spec: str) -> BinarySpec:
-    parts = spec.split(":", 1)
-    if any(len(part) == 0 for part in parts):
-        raise Error(
-            f"Invalid binary spec: {colorize(spec, Syntax.NAME)}; "
-            f"expected {colorize('NAME[:VARIANT]', Syntax.NAME)}"
-        )
-    if len(parts) == 2:
-        name = parts[0]
-        variant = parts[1]
-    else:
-        name = spec
-        variant = None
-    return BinarySpec(name, variant)
-
-
-class ArchiveSpec:
-    target: str
-    hash: str
-    url: str
-    binaries: set[BinarySpec]
-    variant: str | None
-    crate: SimpleNamespace | None
-
-    def __init__(
-        self,
-        target: str,
-        hash: str,
-        url: str,
-        binaries: set[BinarySpec],
-        crate: SimpleNamespace | None,
-    ) -> None:
-        if len(binaries) == 0:
-            raise Error("Archive with no binaries is not allowed")
-        if not is_blake2b(hash):
-            raise Error(
-                f"Archive hash has invalid format: {colorize(hash, Syntax.HASH)}"
-            )
-        variants = set()
-        variant = None
-        for binary in binaries:
-            variants.add(binary.variant)
-            variant = binary.variant
-        if len(variants) > 1:
-            raise Error(
-                f"Only one binary variant per archive is allowed; "
-                f"got {', '.join(colorize(variants, Syntax.NAME))}"
-            )
-        self.target = target
-        self.hash = hash
-        self.url = url
-        self.binaries = binaries
-        self.crate = crate
-        self.variant = variant
-
-    def to_json(self) -> str:
-        json_object = {
-            "target": self.target,
-            "binaries": sorted([binary.name for binary in self.binaries]),
-            "url": self.url,
-            "hash": self.hash,
-        }
-        if self.variant is not None:
-            json_object["variant"] = self.variant
-        return json.dumps(json_object, sort_keys=True, separators=(",", ":"))
-
-
-def parse_archive_spec(
-    json_object: dict[str, object], crate: SimpleNamespace
-) -> ArchiveSpec:
-    def get_string(json_object: dict[str, object], key: str) -> str:
-        value = json_object.get(key)
-        if not isinstance(value, str):
-            raise Error(f"Invalid archive spec: value under `{key}` is not a string")
-        return value
-
-    def get_optinoal_string(json_object: dict[str, object], key: str) -> str | None:
-        value = json_object.get(key)
-        if value is not None and not isinstance(value, str):
-            raise Error(f"Invalid archive spec: value under `{key}` is not a string")
-        return value
-
-    def get_string_list(json_object: dict[str, object], key: str) -> list[str]:
-        value = json_object.get(key)
-        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-            raise Error(
-                f"Invalid archive spec: value under `{key}` is not a list of strings"
-            )
-        return value
-
-    variant = get_optinoal_string(json_object, "variant")
-    return ArchiveSpec(
-        binaries={
-            BinarySpec(name, variant=variant)
-            for name in sorted(get_string_list(json_object, "binaries"))
-        },
-        target=get_string(json_object, "target"),
-        hash=get_string(json_object, "hash"),
-        url=get_string(json_object, "url"),
-        crate=crate,
-    )
+        return cls(name, version, checksum)
 
 
 def blake2b(data: bytes) -> str:
@@ -367,10 +224,10 @@ class CargoRegistry:
             url += f"/{crate.name}/{crate.vers}/download"
         return url
 
-
-def cargo_registry_from_url(base_url: str) -> CargoRegistry:
-    dl = fetch_registry_config(base_url)
-    return CargoRegistry(base_url, dl)
+    @classmethod
+    def from_url(cls, base_url: str) -> Self:
+        dl = fetch_registry_config(base_url)
+        return cls(base_url, dl)
 
 
 def get_crate_prefix(name: str) -> str:
@@ -387,10 +244,8 @@ def get_crate_prefix(name: str) -> str:
             return f"{name[:2]}/{name[2:4]}/{name}"
 
 
-def is_config_file(path: Path) -> bool:
-    return (
-        not path.is_absolute() and len(path.parts) == 2 and path.name == REPO_FILE_NAME
-    )
+def is_cargo_toml(path: Path) -> bool:
+    return not path.is_absolute() and len(path.parts) == 2 and path.name == "Cargo.toml"
 
 
 def guess_rust_host_target_triple() -> str:
@@ -507,31 +362,25 @@ def create_http_request(url: str) -> Request:
 
 def install_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
-        "binaries",
-        metavar="BINARY[:VARIANT]",
-        type=parse_binary_spec,
-        help="Binaries to install",
-        nargs="*",
-    )
-    parser.add_argument(
-        "--generate",
-        action="store_true",
-        help=f"Generate {REPO_FILE_NAME} instead of installing binaries",
-    )
-    parser.add_argument(
-        "--crate",
-        dest="crates",
+        "crates",
         metavar="CRATE[@VERSION_OR_HASH]",
-        type=parse_crate_spec,
-        action="append",
-        help="Rust crates to install binaries from. Can be specified multiple times.",
+        type=CrateSpec.from_str,
+        nargs="*",
+        help="Rust crates to install binaries from",
     )
     parser.add_argument("--target", type=str, default=None, help="Rust target triple")
     parser.add_argument(
         "--registry",
         type=str,
-        default=os.environ.get("YARD_REGISTRY") or "https://index.crates.io",
+        # TODO change to real yard registry...
+        default=os.environ.get("YARD_REGISTRY") or "http://127.0.0.1:22285",
         help="Cargo registry URL [env: YARD_REGISTRY]",
+    )
+    parser.add_argument(
+        "--cargo-registry",
+        type=str,
+        default=os.environ.get("YARD_CARGO_REGISTRY") or "https://index.crates.io",
+        help="Cargo registry URL [env: YARD_CARGO_REGISTRY]",
     )
     parser.add_argument(
         "--min-age",
@@ -547,34 +396,8 @@ def install_arguments(parser: ArgumentParser) -> None:
     )
 
 
-def generate_arguments(parser: ArgumentParser) -> None:
-    parser.add_argument(
-        "--variant", type=str, default=None, help="Variant of the binary"
-    )
-    parser.add_argument("--url", type=str, help="Archive URL template", required=True)
-    parser.add_argument(
-        "--archive-name",
-        type=str,
-        default=None,
-        help="Archive name template",
-    )
-    parser.add_argument("--target", type=str, default=None, help="Rust target triple")
-    parser.add_argument("--profile", type=str, default=None, help="Cargo profile")
-    parser.add_argument(
-        "--release", action="store_true", default=True, help="Use release profile"
-    )
-    parser.add_argument(
-        "-p",
-        "--package",
-        dest="packages",
-        type=str,
-        action="append",
-        help="Cargo packages",
-    )
-
-
 def build_arguments(parser: ArgumentParser) -> None:
-    def default_rustup_hash():
+    def default_rustup_hash() -> str | None:
         # https://github.com/rust-lang/docker-rust/blob/df656acca65532667d6df2bd6193457d9404bc02/x.py#L75
         # TLDR: curl https://static.rust-lang.org/rustup/archive/{rustup_version}/{arch}/rustup-init.sha256
         hashes = {
@@ -583,7 +406,7 @@ def build_arguments(parser: ArgumentParser) -> None:
         }
         return hashes.get(rust_host_target_triple())
 
-    def default_docker_image():
+    def default_docker_image() -> str | None:
         hashes = {
             # amd64
             "x86_64-unknown-linux-gnu": "buildpack-deps@sha256:cba7fa3c133e3110d747518182a10a8f969691e6788abea5f454ce7f83de1542",
@@ -593,11 +416,10 @@ def build_arguments(parser: ArgumentParser) -> None:
         return hashes.get(rust_host_target_triple())
 
     parser.add_argument(
-        "crates",
+        "crate",
         metavar="CRATE[@VERSION_OR_HASH]",
-        type=parse_crate_spec,
-        nargs="*",
-        help="Rust crates to build binaries from",
+        type=CrateSpec.from_str,
+        help="Rust crate to build binaries from",
     )
     parser.add_argument("--target", type=str, default=None, help="Rust target triple")
     parser.add_argument("--profile", type=str, default="release", help="Cargo profile")
@@ -627,10 +449,16 @@ def build_arguments(parser: ArgumentParser) -> None:
         help="Docker image",
     )
     parser.add_argument(
-        "--registry",
+        "--cargo-registry",
         type=str,
-        default=os.environ.get("YARD_REGISTRY") or "https://index.crates.io",
-        help="Cargo registry URL [env: YARD_REGISTRY]",
+        default=os.environ.get("YARD_CARGO_REGISTRY") or "https://index.crates.io",
+        help="Cargo registry URL [env: YARD_CARGO_REGISTRY]",
+    )
+    parser.add_argument(
+        "--cache-rustup",
+        action="store_true",
+        default=False,
+        help="Cache toolchains downloaded by rustup",
     )
 
 
@@ -659,13 +487,6 @@ def parse_arguments() -> Namespace:
             formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         )
     )
-    generate_arguments(
-        subparsers.add_parser(
-            "generate",
-            help="Generate archives",
-            formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        )
-    )
     install_arguments(
         subparsers.add_parser(
             "install",
@@ -679,21 +500,11 @@ def parse_arguments() -> Namespace:
     args.verbose = not args.quiet
     match args.subcommand:
         case "build":
-            args.crates = set(args.crates)
+            # TODO
             args.min_age = timedelta(days=0)
-        case "generate":
-            if args.release and args.profile is None:
-                args.profile = "release"
-            if args.packages is None:
-                args.packages = []
-            args.packages = sorted(set(args.packages))
+            if args.target is None:
+                args.target = rust_host_target_triple()
         case "install":
-            if args.crates is None:
-                args.crates = [
-                    CrateSpec(binary.name, version=None, checksum=None)
-                    for binary in args.binaries
-                ]
-            args.binaries = set(args.binaries)
             args.crates = sorted(set(args.crates))
     return args
 
@@ -708,7 +519,7 @@ def find_installation_candidate(
     url = registry.get_metadata_url(crate.name)
     if args.verbose:
         print(
-            f"Downloading {colorize(crate.name, Syntax.NAME)} metadata from {colorize(url, Syntax.URL)}",
+            f"Downloading {colorize(crate.name, Syntax.NAME)}'s metadata from {colorize(url, Syntax.URL)}",
             file=sys.stderr,
         )
     with urllib.request.urlopen(create_http_request(url)) as response:
@@ -790,214 +601,62 @@ def download_crate(
     return data
 
 
-def download_archives_metadata(
-    candidate: SimpleNamespace, crate: str, registry: CargoRegistry, args: Namespace
-) -> list[ArchiveSpec]:
-    filename = f"{crate}-{candidate.vers}.crate"
-    data = download_crate(candidate, crate, registry, args)
-    config = None
+def extract_cargo_toml(data: bytes, archive_file_name: str) -> dict[str, Any]:
+    cargo_toml = None
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         for member in tar.getmembers():
-            if not member.isfile() or not is_config_file(Path(member.name)):
+            if not member.isfile() or not is_cargo_toml(Path(member.name)):
                 continue
             extracted_file = tar.extractfile(member)
             if extracted_file is not None:
                 with extracted_file:
-                    config = extracted_file.read()
+                    cargo_toml = extracted_file.read()
                     break
-    if config is None:
+    if cargo_toml is None:
         raise Error(
-            f"Failed to extract {colorize(REPO_FILE_NAME, Syntax.PATH)} "
-            f"from {colorize(filename, Syntax.PATH)}"
+            f"Failed to extract {colorize('Cargo.toml', Syntax.PATH)} "
+            f"from {colorize(archive_file_name, Syntax.PATH)}"
         )
-    all_archives = []
-    for line in config.decode("utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            archive = parse_archive_spec(json.loads(line), candidate)
-            all_archives.append(archive)
-        except Exception as e:
-            log_warning(
-                f"Skipping invalid archive spec from {colorize(filename, Syntax.PATH)}: "
-                f"{colorize(line, Syntax.CODE)}; {e}"
-            )
-    return all_archives
+    return tomllib.loads(cargo_toml.decode("utf-8"))
 
 
-def extract_binaries_from_tar_archive(
-    data: bytes, binaries: set[BinarySpec], archive_file_name: str
-) -> dict[BinarySpec, bytes]:
+def extract_binaries(
+    data: bytes, binary_paths: set[str], archive_file_name: str
+) -> dict[str, bytes]:
     suffix = ".exe" if platform.system().lower() == "windows" else ""
-    binaries_map = {binary.name + suffix: binary for binary in binaries}
     extracted_files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         for member in tar.getmembers():
-            file_name = Path(member.name).name
+            file_path = member.name
             if not member.isfile():
                 continue
-            binary = binaries_map.get(file_name)
-            if binary is None:
+            if (file_path + suffix) not in binary_paths:
                 continue
-            if binary in extracted_files:
+            if file_path in extracted_files:
                 raise Error(
-                    f"Multiple {colorize(file_name, Syntax.PATH)} found in the archive"
+                    f"Multiple {colorize(file_path, Syntax.PATH)} found in the archive"
                 )
             extracted_file = tar.extractfile(member)
             if extracted_file is not None:
                 with extracted_file:
-                    extracted_files[binary] = extracted_file.read()
+                    extracted_files[file_path] = extracted_file.read()
     extracted_binaries = set(extracted_files.keys())
-    if extracted_binaries != binaries:
-        missing = sorted(binaries - extracted_binaries)
+    if extracted_binaries != binary_paths:
+        missing = sorted(binary_paths - extracted_binaries)
         raise Error(
             f"The following binaries are missing in {colorize(archive_file_name, Syntax.PATH)}: "
-            f"{', '.join([colorize(str(binary), Syntax.NAME) for binary in missing])}"
+            f"{', '.join([colorize(binary, Syntax.NAME) for binary in missing])}"
         )
     return extracted_files
 
 
-def select_binaries(
-    all_archives: list[ArchiveSpec], target: str, args: Namespace
-) -> list[ArchiveSpec]:
-    all_archives = [
-        archive
-        for archive in all_archives
-        if archive.target == target and not archive.binaries.isdisjoint(args.binaries)
-    ]
-    available = {binary for archive in all_archives for binary in archive.binaries}
-    if not args.binaries.issubset(available):
-        missing = sorted(args.binaries - available)
-        missing_str = ", ".join(
-            [colorize(str(binary), Syntax.NAME) for binary in missing]
-        )
-        raise Error(
-            f"The following binaries are missing in the archives: {missing_str}"
-        )
-    for binary in args.binaries:
-        for archive in all_archives:
-            archive.binaries = archive.binaries.intersection(args.binaries)
-    return all_archives
-
-
-def install_binaries(
-    candidates: list[ArchiveSpec], target: str, args: Namespace
-) -> None:
-    candidates.sort(reverse=True, key=lambda archive: len(archive.binaries))
-    cargo_bin = get_cargo_home() / "bin"
-    crates = []
-    binaries = []
-    remaining_binaries = args.binaries
-    for archive in candidates:
-        binaries_str = ", ".join(
-            [colorize(str(binary), Syntax.NAME) for binary in archive.binaries]
-        )
-        if args.verbose:
-            print(
-                f"Downloading {binaries_str} from {colorize(archive.url, Syntax.URL)}",
-                file=sys.stderr,
-            )
-        try:
-            with urllib.request.urlopen(create_http_request(archive.url)) as response:
-                archive_file_name = response.info().get_filename()
-                if archive_file_name is None:
-                    archive_file_name = archive.url.split("/")[-1]
-                data = response.read()
-            actual_hash = blake2b(data)
-            if not actual_hash == archive.hash:
-                raise Error(
-                    f"{colorize(archive_file_name, Syntax.PATH)} hash mismatch:\n"
-                    f"  expected {colorize(archive.hash, Syntax.HASH)}\n"
-                    f"    actual {colorize(actual_hash, Syntax.HASH)}"
-                )
-            if args.verbose:
-                print(
-                    f"Verified {colorize(archive_file_name, Syntax.PATH)} hash",
-                    file=sys.stderr,
-                )
-            extracted_files = extract_binaries_from_tar_archive(
-                data, archive.binaries, archive_file_name
-            )
-            if not args.dry_run:
-                cargo_bin.mkdir(parents=True, exist_ok=True)
-            if archive.crate is not None:
-                crates.append(f"--crate {archive.crate.name}@{archive.crate.cksum}")
-            for binary, data in extracted_files.items():
-                if not args.dry_run:
-                    file_name = binary.name
-                    tmp_target_file = cargo_bin / f".{file_name}.tmp"
-                    with open(tmp_target_file, "wb") as file:
-                        file.write(data)
-                        file.flush()
-                        os.fsync(file.fileno())
-                    target_file = cargo_bin / file_name
-                    target_file.unlink(missing_ok=True)
-                    tmp_target_file.rename(target_file)
-                    target_file.chmod(0o755)
-                    if args.verbose:
-                        print(
-                            f"Installed {colorize(file_name, Syntax.PATH)} "
-                            f"as {colorize(target_file, Syntax.PATH)}",
-                            file=sys.stderr,
-                        )
-                binaries.append(str(binary))
-                remaining_binaries.remove(binary)
-        except Exception as e:
-            log_error(
-                f"Failed to download {colorize(archive.url, Syntax.URL)} and install {binaries_str}: {e}"
-            )
-            continue
-        if len(remaining_binaries) == 0:
-            break
-    if len(remaining_binaries) != 0:
-        remaining_str = ", ".join(
-            [colorize(str(binary), Syntax.NAME) for binary in remaining_binaries]
-        )
-        raise Error(f"The following binaries failed to install: {remaining_str}")
-    if args.verbose or args.dry_run:
-        print(
-            "🎉 Done!\n\nUse the following command to reproduce the installation:\n",
-            file=sys.stderr,
-        )
-        lines = [f"yard --target {target}"]
-        lines += sorted(crates)
-        lines.append(" ".join(sorted(binaries)))
-        print(" \\\n    ".join(lines))
-
-
-def install_crates(args: Namespace) -> None:
-    now = datetime.now(UTC)
-    all_archives: list[ArchiveSpec] = []
-    registry = cargo_registry_from_url(args.registry)
-    for crate in args.crates:
-        candidate = find_installation_candidate(crate, registry, now, args)
-        try:
-            all_archives += download_archives_metadata(
-                candidate, crate.name, registry, args
-            )
-        except Exception as e:
-            raise Error(
-                f"Failed to download archives metadata for {colorize(crate.name, Syntax.NAME)}: {e}"
-            ) from e
-    target = rust_host_target_triple() if args.target is None else args.target
-    candidates = select_binaries(all_archives, target, args)
-    install_binaries(candidates, target, args)
-
-
+@dataclass
 class CargoPackage:
     name: str
     version: str
     repository: str | None
     binaries: list[str]
-    files: list[Path]
-
-    def __init__(self, name, version, repository, binaries) -> None:
-        self.name = name
-        self.version = version
-        self.repository = repository
-        self.binaries = binaries
-        self.files = []
+    files: list[Path] = field(default_factory=list)
 
     def __str__(self) -> str:
         s = f"{self.name}"
@@ -1036,155 +695,33 @@ def cargo_workspace_binaries() -> tuple[Path, list[CargoPackage]]:
             binaries.sort()
             crates.append(
                 CargoPackage(
-                    package["name"],
-                    package["version"],
-                    package.get("repository"),
-                    binaries,
+                    name=package["name"],
+                    version=package["version"],
+                    repository=package.get("repository"),
+                    binaries=binaries,
                 )
             )
 
     return target_dir, crates
 
 
-def find_crate_binaries(
-    crates: list[CargoPackage], target_dir: Path, target: str, args: Namespace
-) -> None:
-    for crate in crates:
-        for name in crate.binaries:
-            paths = [
-                target_dir / args.profile / name,
-                target_dir / target / args.profile / name,
-            ]
-            if platform.system().lower() == "windows":
-                paths = [path.with_suffix(".exe") for path in paths]
-            found = None
-            for path in paths:
-                if path.is_file() and os.access(path, os.X_OK):
-                    if found is not None:
-                        raise Error(
-                            f"Binary {colorize(name, Syntax.NAME)} found in multiple locations:\n"
-                            f"- {colorize(found, Syntax.PATH)}\n- {colorize(path, Syntax.PATH)}"
-                        )
-                    found = path
-            if found is None:
-                raise Error(
-                    f"Binary {colorize(name, Syntax.NAME)} not found; "
-                    f"tried {colorize(paths[0], Syntax.PATH)} and {colorize(paths[1], Syntax.PATH)}"
-                )
-            crate.files.append(found)
-        crate.files.sort()
-
-
-def group_crates_into_archives(
-    crates: list[CargoPackage], target: str, args: Namespace
-) -> dict[str, SimpleNamespace]:
-    archives: dict[str, SimpleNamespace] = {}
-    for crate in crates:
-        try:
-            url = args.url.format(crate=crate, target=target)
-        except Exception as e:
-            raise Error(
-                f"Failed to interpolate {colorize(args.url, Syntax.CODE)}: {e}"
-            ) from e
-        if args.archive_name is None:
-            archive_name = url.split("/")[-1]
-        else:
-            archive_name = args.archive_name.format(crate=crate, target=target)
-        if archive_name in archives:
-            archives[archive_name].crates.append(crate)
-        else:
-            archive = SimpleNamespace()
-            archive.url = url
-            archive.crates = [crate]
-            archives[archive_name] = archive
-    for archive_name, archive in archives.items():
-        file_names = set()
-        for crate in archive.crates:
-            for file in crate.files:
-                if file.name in file_names:
-                    raise Error(
-                        f"Multiple binaries with the same name in {colorize(archive_name, Syntax.PATH)}: "
-                        f"{colorize(file.name, Syntax.PATH)}"
-                    )
-                file_names.add(file.name)
-        archive.crates.sort()
-    return archives
-
-
-def generate_archives(args: Namespace) -> None:
-    target_dir, crates = cargo_workspace_binaries()
-    target = rust_host_target_triple() if args.target is None else args.target
-    find_crate_binaries(crates, target_dir, target, args)
-    if args.verbose:
-        print(f"Target: {target}", file=sys.stderr)
-        print(f"Profile: {args.profile}", file=sys.stderr)
-        print(f"Crates: {', '.join([str(crate) for crate in crates])}", file=sys.stderr)
-    archives = group_crates_into_archives(crates, target, args)
-    archive_specs = []
-    for archive_name, archive in archives.items():
-        extension = archive_name.split(".")[-1]
-        if not extension == "gz":
-            raise Error("Only tar.gz archives are currently supported")
-        archive_path = Path(archive_name)
-        with (
-            gzip.GzipFile(archive_path, "wb", mtime=0, compresslevel=9) as gzip_file,
-            tarfile.open(fileobj=gzip_file, mode="w:") as tar,
-        ):
-            for crate in archive.crates:
-                for path in crate.files:
-                    metadata = tarfile.TarInfo(name=path.name)
-                    metadata.mtime = 0
-                    metadata.mode = 0o755
-                    metadata.uid = 0
-                    metadata.gid = 0
-                    metadata.uname = "root"
-                    metadata.gname = "root"
-                    if args.verbose:
-                        print(
-                            f"Adding {colorize(path, Syntax.PATH)} to {colorize(archive_name, Syntax.NAME)}",
-                            file=sys.stderr,
-                        )
-                    with open(path, "rb") as file:
-                        contents = file.read()
-                        metadata.size = len(contents)
-                        tar.addfile(metadata, fileobj=io.BytesIO(contents))
-        if args.verbose:
-            print(
-                f"Packaged {', '.join([colorize(crate, Syntax.NAME) for crate in archive.crates])} "
-                f"as {colorize(archive_path, Syntax.PATH)}",
-                file=sys.stderr,
-            )
-        with open(archive_path, "rb") as file:
-            hash = blake2b(file.read())
-        binaries = {
-            BinarySpec(name, args.variant)
-            for name in crate.binaries
-            for crate in archive.crates
-        }
-        archive_specs.append(
-            ArchiveSpec(
-                target=target,
-                binaries=binaries,
-                url=archive.url,
-                hash=hash,
-                crate=None,
-            ).to_json()
-        )
-    archive_specs.sort()
-    with open(REPO_FILE_NAME, "w", encoding="utf-8") as file:
-        for spec in archive_specs:
-            print(spec, file=file)
-
-
 class WorkDirs:
     rustup: Path
     cargo: Path
 
-    def __init__(self, workdir: Path) -> None:
-        self.rustup = workdir / "rustup"
+    def __init__(self, workdir: Path, args: Namespace) -> None:
+        if args.cache_rustup:
+            home_str = os.environ.get("HOME", None)
+            if home_str is None:
+                home = Path.home()
+            else:
+                home = Path(home_str)
+            self.rustup = home / ".cache" / "yard" / args.rust_version / args.target
+        else:
+            self.rustup = workdir / "rustup"
         self.cargo = workdir / "cargo"
         for path in [self.rustup, self.cargo]:
-            os.makedirs(path)
+            os.makedirs(path, exist_ok=True)
 
 
 def get_rustup_init_url(
@@ -1235,7 +772,11 @@ def install_rust_toolchain(
         "-c",
         rustup_script,
     ]
-    subprocess.run(docker + env + sh, check=True)
+    result = subprocess.run(
+        docker + env + sh, check=False, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise Error(f"Failed to install Rust toolchain with `rustup`:\n{result.stderr}")
 
 
 class CrateDirs:
@@ -1275,7 +816,7 @@ def cargo_fetch(
         "RUSTUP_HOME=/rustup",
         "PATH=/cargo/bin:/usr/bin",
     ]
-    cargo = ["cargo", "fetch", "--locked", f"--target={target}"]
+    cargo = ["cargo", "fetch", "--quiet", "--locked", f"--target={target}"]
     subprocess.run(docker + env + cargo, check=True)
 
 
@@ -1310,6 +851,7 @@ def cargo_build(
     cargo = [
         "cargo",
         "build",
+        "--quiet",
         "--locked",
         "--offline",
         f"--target={target}",
@@ -1369,7 +911,7 @@ def cargo_metadata_binaries(
     return binaries
 
 
-def tar_members_stripped(tar: TarFile):
+def tar_members_stripped(tar: TarFile) -> Iterable[TarInfo]:
     prefixes = []
     for member in tar.getmembers():
         path = Path(member.name)
@@ -1384,45 +926,50 @@ def tar_members_stripped(tar: TarFile):
         yield member
 
 
+@dataclass
 class UrlInput:
     url: str
-    hash: str
+    digest: str
 
-    def __init__(self, url: str, hash: str) -> None:
-        self.url = url
-        self.hash = hash
-
-    def __lt__(self, other) -> bool:
-        return (self.url, self.hash) < (other.url, other.hash)
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, UrlInput):
+            return False
+        return (self.url, self.digest) < (other.url, other.digest)
 
 
+@dataclass
 class FileInput:
     path: str
-    hash: str
+    digest: str
 
-    def __init__(self, path: str, hash: str) -> None:
-        self.path = path
-        self.hash = hash
-
-    def __lt__(self, other) -> bool:
-        return (self.path, self.hash) < (other.path, other.hash)
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, FileInput):
+            return False
+        return (self.path, self.digest) < (other.path, other.digest)
 
 
+@dataclass
+class CrateProvenance:
+    name: str
+    version: str
+    repository: str | None
+    url: str
+    digest: str
+
+
+def python_digest() -> str:
+    with open(sys.executable, "rb") as f:
+        return pretty_blake2b(f.read())
+
+
+@dataclass
 class Provenance:
-    python: str
-    rustup: UrlInput | None
-    rustup_dir: str | None
-    cargo_dir: str | None
-    crates: list[UrlInput]
-    binaries: list[FileInput]
-
-    def __init__(self) -> None:
-        self.python = python_hash()
-        self.rustup = None
-        self.rustup_dir = None
-        self.cargo_dir = None
-        self.crates = []
-        self.binaries = []
+    python: str = field(default_factory=python_digest)
+    rustup: UrlInput | None = None
+    rustup_dir: str | None = None
+    cargo_dir: str | None = None
+    crate: CrateProvenance | None = None
+    binaries: list[FileInput] = field(default_factory=list)
 
     def to_json(self) -> str:
         json_object = {
@@ -1430,21 +977,15 @@ class Provenance:
             "rustup": self.rustup.__dict__,
             "rustup_dir": self.rustup_dir,
             "cargo_dir": self.cargo_dir,
-            "crates": [crate.__dict__ for crate in sorted(self.crates)],
+            "crate": self.crate.__dict__,
             "binaries": [binary.__dict__ for binary in sorted(self.binaries)],
         }
         return json.dumps(json_object, sort_keys=True, separators=(",", ":"))
 
 
-def python_hash() -> str:
-    with open(sys.executable, "rb") as f:
-        return pretty_blake2b(f.read())
-
-
-def build_crates(args: Namespace) -> None:
+def build_crate(args: Namespace) -> None:
     now = datetime.now(UTC)
-    registry = cargo_registry_from_url(args.registry)
-    target = rust_host_target_triple() if args.target is None else args.target
+    registry = CargoRegistry.from_url(args.cargo_registry)
     provenance = Provenance()
     try:
         uid = os.getuid()
@@ -1457,43 +998,58 @@ def build_crates(args: Namespace) -> None:
         gid = 65534
     all_binaries = {}
     with tempfile.TemporaryDirectory(prefix="yard-") as workdir:
-        workdirs = WorkDirs(Path(workdir).absolute())
-        install_rust_toolchain(workdirs, uid, gid, target, args)
+        workdirs = WorkDirs(Path(workdir).absolute(), args)
+        install_rust_toolchain(workdirs, uid, gid, args.target, args)
         provenance.rustup = UrlInput(
-            get_rustup_init_url(args.rustup_dist_server, args.rustup_version, target),
+            get_rustup_init_url(
+                args.rustup_dist_server, args.rustup_version, args.target
+            ),
             f"sha256:{args.rustup_hash}",
         )
         provenance.rustup_dir = hash_directory(workdirs.rustup)
         provenance.cargo_dir = hash_directory(workdirs.cargo)
-        for crate in args.crates:
-            candidate = find_installation_candidate(crate, registry, now, args)
-            data = download_crate(candidate, crate.name, registry, args)
-            provenance.crates.append(
-                UrlInput(
-                    registry.get_download_url(candidate), f"sha256:{candidate.cksum}"
+        crate = args.crate
+        candidate = find_installation_candidate(crate, registry, now, args)
+        data = download_crate(candidate, crate.name, registry, args)
+        cargo_toml = extract_cargo_toml(data, f"{crate.name}-{candidate.vers}.crate")
+        provenance.crate = CrateProvenance(
+            name=candidate.name,
+            version=candidate.vers,
+            repository=getattr(cargo_toml["package"], "repository", None),
+            url=registry.get_download_url(candidate),
+            digest=f"sha256:{candidate.cksum}",
+        )
+        with tempfile.TemporaryDirectory(prefix="yard-crate-") as tmpdir:
+            crate_dirs = CrateDirs(Path(tmpdir).absolute())
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+                tar.extractall(
+                    members=tar_members_stripped(tar),
+                    path=crate_dirs.src,
+                    filter="data",
                 )
-            )
-            with tempfile.TemporaryDirectory(prefix="yard-crate-") as tmpdir:
-                crate_dirs = CrateDirs(Path(tmpdir).absolute())
-                with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                    tar.extractall(
-                        members=tar_members_stripped(tar),
-                        path=crate_dirs.src,
-                        filter="data",
+            if args.verbose:
+                print(
+                    f"Downloading {colorize(crate.name, Syntax.NAME)}'s dependencies",
+                    file=sys.stderr,
+                )
+            cargo_fetch(workdirs, crate_dirs, uid, gid, args.target, args)
+            if args.verbose:
+                print(
+                    f"Building {colorize(crate.name, Syntax.NAME)}'s code without network access",
+                    file=sys.stderr,
+                )
+            cargo_build(workdirs, crate_dirs, uid, gid, args.target, args)
+            binaries = cargo_metadata_binaries(workdirs, crate_dirs, uid, gid, args)
+            for binary in binaries:
+                if binary in all_binaries:
+                    raise Error(f"Duplicate binary name: {binary}")
+                binary_path = crate_dirs.target / args.target / args.profile / binary
+                with open(binary_path, "rb") as file:
+                    contents = file.read()
+                    all_binaries[binary] = contents
+                    provenance.binaries.append(
+                        FileInput(binary, pretty_blake2b(contents))
                     )
-                cargo_fetch(workdirs, crate_dirs, uid, gid, target, args)
-                cargo_build(workdirs, crate_dirs, uid, gid, target, args)
-                binaries = cargo_metadata_binaries(workdirs, crate_dirs, uid, gid, args)
-                for binary in binaries:
-                    if binary in all_binaries:
-                        raise Error(f"Duplicate binary name: {binary}")
-                    binary_path = crate_dirs.target / target / args.profile / binary
-                    with open(binary_path, "rb") as file:
-                        contents = file.read()
-                        all_binaries[binary] = contents
-                        provenance.binaries.append(
-                            FileInput(binary, pretty_blake2b(contents))
-                        )
     sorted_binaries = sorted(all_binaries.items())
     archive_path = Path("archive.tar.gz")
     with (
@@ -1519,14 +1075,169 @@ def build_crates(args: Namespace) -> None:
         f.write(provenance.to_json())
 
 
+@dataclass
+class YardRegistry:
+    base_url: str
+
+    def get_crate_url(self, crate_name: str) -> str:
+        digest = hashlib.blake2b(crate_name.encode("utf-8")).hexdigest()
+        return f"{self.base_url}/crates/{digest[:2]}/{digest[2:4]}/{crate_name}.jsonl"
+
+    def get_store_url(self, digest: str) -> str:
+        return f"{self.base_url}/store/{digest[:2]}/{digest[2:4]}/{digest[4:]}.json"
+
+
+@lru_cache(maxsize=128)
+def download_store_item(url: str, verbose: bool) -> bytes:
+    if verbose:
+        print(
+            f"Downloading store item from {colorize(url, Syntax.URL)}", file=sys.stderr
+        )
+    with urllib.request.urlopen(create_http_request(url)) as response:
+        return response.read()
+
+
+@dataclass
+class ArtifactSpec:
+    sigstore_bundle_digest: str
+    provenance_log_digest: str
+    crate_version: str
+    binaries: list[str]
+    url: str
+    rust_target: str
+
+
+def install_crates(args: Namespace) -> None:
+    registry = YardRegistry(args.registry)
+    cargo_registry = CargoRegistry.from_url(args.cargo_registry)
+    now = datetime.now(UTC)
+    target = rust_host_target_triple() if args.target is None else args.target
+    cargo_bin = get_cargo_home() / "bin"
+    for crate in args.crates:
+        candidate = find_installation_candidate(crate, cargo_registry, now, args)
+        print(candidate)
+        data = download_crate(candidate, crate.name, cargo_registry, args)
+        cargo_toml = extract_cargo_toml(data, f"{crate.name}-{candidate.vers}.crate")
+        crates_io_repository = cargo_toml["package"]["repository"]
+        crate_url = registry.get_crate_url(crate.name)
+        if args.verbose:
+            print(
+                f"Downloading {colorize(crate.name, Syntax.NAME)} artifact metadata from {colorize(crate_url, Syntax.URL)}",
+                file=sys.stderr,
+            )
+        with urllib.request.urlopen(create_http_request(crate_url)) as response:
+            data = response.read().decode("utf-8")
+        artifact_specs = []
+        for line in data.splitlines():
+            spec = json.loads(line, object_hook=lambda d: ArtifactSpec(**d))
+            if spec.rust_target != target:
+                continue
+            artifact_specs.append(spec)
+        if len(artifact_specs) == 0:
+            raise Error(
+                f"Failed to find matching binary for Rust target {colorize(target, Syntax.NAME)}"
+            )
+        artifact_spec = artifact_specs[-1]
+        sigstore_bundle_url = registry.get_store_url(
+            artifact_spec.sigstore_bundle_digest
+        )
+        sigstore_bundle = download_store_item(sigstore_bundle_url, args.verbose)
+        if args.verbose:
+            print(
+                f"Downloading {colorize(crate.name, Syntax.NAME)} archive from {colorize(artifact_spec.url, Syntax.URL)}",
+                file=sys.stderr,
+            )
+        with urllib.request.urlopen(create_http_request(artifact_spec.url)) as response:
+            archive_data = response.read()
+        # TODO
+        crates_io_repository = crates_io_repository.replace("kpea", "yard")
+        repo = get_github_repo(crates_io_repository)
+        verify_artifact(archive_data, sigstore_bundle, repo, crate.name, args.verbose)
+        extracted_binaries = extract_binaries(
+            archive_data, set(artifact_spec.binaries), "archive.tar.gz"
+        )
+        for binary_path, data in extracted_binaries.items():
+            if not args.dry_run:
+                file_name = Path(binary_path).name
+                tmp_target_file = cargo_bin / f".{file_name}.tmp"
+                with open(tmp_target_file, "wb") as file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                target_file = cargo_bin / file_name
+                target_file.unlink(missing_ok=True)
+                tmp_target_file.rename(target_file)
+                target_file.chmod(0o755)
+                if args.verbose:
+                    print(
+                        f"Installed {colorize(file_name, Syntax.PATH)} "
+                        f"as {colorize(target_file, Syntax.PATH)}",
+                        file=sys.stderr,
+                    )
+
+
+def get_github_repo(url: str) -> str:
+    "Returns GitHub repository as `owner/repo` for the provided full repository URL"
+    prefix = "https://github.com/"
+    if not url.lower().startswith(prefix):
+        raise Error(f"Invalid GitHub repository URL: {url}")
+    return url[len(prefix) :]
+
+
+def get_github_url(url: str) -> str:
+    return f"https://github.com/{url}"
+
+
+def verify_artifact(
+    archive_data: bytes,
+    sigstore_bundle_data: bytes,
+    repo: str,
+    crate_name: str,
+    verbose: bool,
+) -> None:
+    signer_workflow = "igankevich/yard/.github/workflows/yard.yml"
+    with tempfile.TemporaryDirectory(prefix="yard-") as workdir:
+        archive_file = Path(workdir) / "archive.tar.gz"
+        with open(archive_file, "wb") as file:
+            file.write(archive_data)
+        bundle_file = Path(workdir) / "bundle.json"
+        with open(bundle_file, "wb") as file:
+            file.write(sigstore_bundle_data)
+        result = subprocess.run(
+            [
+                "gh",
+                "attestation",
+                "verify",
+                "--deny-self-hosted-runners",
+                "--bundle",
+                bundle_file,
+                "--repo",
+                repo,
+                "--signer-workflow",
+                signer_workflow,
+                archive_file,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode != 0:
+        raise Error(f"Failed to verify artifact:\n{result.stderr}")
+    if verbose:
+        print(
+            f"Verified that {colorize(crate_name, Syntax.NAME)} "
+            f"was produced by {colorize(get_github_url(signer_workflow), Syntax.URL)} "
+            f"called from {colorize(get_github_url(repo), Syntax.URL)}",
+            file=sys.stderr,
+        )
+
+
 def main() -> None:
     try:
         args = parse_arguments()
         match args.subcommand:
             case "build":
-                build_crates(args)
-            case "generate":
-                generate_archives(args)
+                build_crate(args)
             case "install":
                 install_crates(args)
     except Exception as e:

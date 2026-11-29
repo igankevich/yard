@@ -32,6 +32,7 @@ check_with_mypy() {
 check_with_pyrefly() {
     pip install pyrefly
     pyrefly check --output-format=github yard
+    pyrefly coverage check --output-format=github yard
 }
 
 main
