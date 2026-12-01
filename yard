@@ -249,16 +249,17 @@ def is_cargo_toml(path: Path) -> bool:
     return not path.is_absolute() and len(path.parts) == 2 and path.name == "Cargo.toml"
 
 
-def guess_rust_host_target_triple() -> str:
-    def rust_arch() -> str:
-        match platform.machine().lower():
-            case "amd64" | "x86_64":
-                return "x86_64"
-            case "arm64" | "aarch64":
-                return "aarch64"
-            case arch:
-                return arch
+def rust_arch() -> str:
+    match platform.machine().lower():
+        case "amd64" | "x86_64":
+            return "x86_64"
+        case "arm64" | "aarch64":
+            return "aarch64"
+        case arch:
+            return arch
 
+
+def guess_rust_host_target_triple() -> str:
     arch = rust_arch()
     match platform.system().lower():
         case "linux":
@@ -402,19 +403,19 @@ def build_arguments(parser: ArgumentParser) -> None:
         # https://github.com/rust-lang/docker-rust/blob/df656acca65532667d6df2bd6193457d9404bc02/x.py#L75
         # TLDR: curl https://static.rust-lang.org/rustup/archive/{rustup_version}/{arch}/rustup-init.sha256
         hashes = {
-            "x86_64-unknown-linux-gnu": "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4",
-            "aarch64-unknown-linux-gnu": "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
+            "x86_64": "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4",
+            "aarch64": "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
         }
-        return hashes.get(rust_host_target_triple())
+        return hashes.get(rust_arch())
 
     def default_docker_image() -> str | None:
         hashes = {
             # amd64
-            "x86_64-unknown-linux-gnu": "buildpack-deps@sha256:cba7fa3c133e3110d747518182a10a8f969691e6788abea5f454ce7f83de1542",
+            "x86_64": "buildpack-deps@sha256:cba7fa3c133e3110d747518182a10a8f969691e6788abea5f454ce7f83de1542",
             # arm64-v8
-            "aarch64-unknown-linux-gnu": "buildpack-deps@sha256:f719cedddb6ca673716cb4564b9298bbaa7fea8b4ae8a78e4ead2b2299ed6c62",
+            "aarch64": "buildpack-deps@sha256:f719cedddb6ca673716cb4564b9298bbaa7fea8b4ae8a78e4ead2b2299ed6c62",
         }
-        return hashes.get(rust_host_target_triple())
+        return hashes.get(rust_arch())
 
     parser.add_argument(
         "crate",
@@ -501,6 +502,10 @@ def parse_arguments() -> Namespace:
     args.verbose = not args.quiet
     match args.subcommand:
         case "build":
+            if args.docker_image is None:
+                raise Error("Please specify `--docker-image` for your platform")
+            if args.rustup_hash is None:
+                raise Error("Please specify `--rustup-hash` for your platform")
             # TODO
             args.min_age = timedelta(days=0)
             if args.target is None:
@@ -1234,16 +1239,16 @@ def verify_artifact(
 
 
 def main() -> None:
-    #try:
-    args = parse_arguments()
-    match args.subcommand:
-        case "build":
-            build_crate(args)
-        case "install":
-            install_crates(args)
-    #except Exception as e:
-    #    log_error(f"{e}")
-    #    sys.exit(1)
+    try:
+        args = parse_arguments()
+        match args.subcommand:
+            case "build":
+                build_crate(args)
+            case "install":
+                install_crates(args)
+    except Exception as e:
+        log_error(f"{e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
