@@ -18,6 +18,7 @@ import tempfile
 import tomllib
 import urllib.request
 from argparse import ArgumentParser, Namespace
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -26,7 +27,7 @@ from pathlib import Path
 from re import Pattern
 from tarfile import TarFile, TarInfo
 from types import SimpleNamespace
-from typing import Any, Iterable, Self
+from typing import Any, Self
 from urllib.request import Request
 
 
@@ -1233,16 +1234,16 @@ def verify_artifact(
 
 
 def main() -> None:
-    try:
-        args = parse_arguments()
-        match args.subcommand:
-            case "build":
-                build_crate(args)
-            case "install":
-                install_crates(args)
-    except Exception as e:
-        log_error(f"{e}")
-        sys.exit(1)
+    #try:
+    args = parse_arguments()
+    match args.subcommand:
+        case "build":
+            build_crate(args)
+        case "install":
+            install_crates(args)
+    #except Exception as e:
+    #    log_error(f"{e}")
+    #    sys.exit(1)
 
 
 if __name__ == "__main__":
