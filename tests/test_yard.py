@@ -35,7 +35,7 @@ class TestCrateSpec(unittest.TestCase):
         @given(CRATE_NAME, st.one_of([SHA256_HASH, CRATE_VERSION]))
         def round_trip(crate_name, version_or_hash):
             raw_spec = f"{crate_name}@{version_or_hash}"
-            spec = yard.parse_crate_spec(raw_spec)
+            spec = yard.CrateSpec.from_str(raw_spec)
             assert str(spec) == raw_spec
 
         round_trip()
@@ -43,84 +43,8 @@ class TestCrateSpec(unittest.TestCase):
     def test_bad(self):
         for raw_spec in ["", "@", "x@", "@x"]:
             with self.assertRaises(yard.Error):
-                yard.parse_crate_spec(raw_spec)
-        self.assertEqual("x@@", str(yard.parse_crate_spec("x@@")))
-
-
-BINARY_NAME = CRATE_NAME
-BINARY_VARIANT = BINARY_NAME
-
-
-class TestBinarySpec(unittest.TestCase):
-    def test_good(self):
-        @given(BINARY_NAME, BINARY_VARIANT)
-        def round_trip(name, variant):
-            raw_spec = f"{name}:{variant}"
-            spec = yard.parse_binary_spec(raw_spec)
-            assert str(spec) == raw_spec
-
-        round_trip()
-
-    def test_bad(self):
-        for raw_spec in ["", ":", "x:", ":x", "x::"]:
-            with self.assertRaises(yard.Error):
-                yard.parse_binary_spec(raw_spec)
-
-
-TARGET = st.from_regex("[a-zA-Z0-9_-]+", fullmatch=True)
-
-
-class TestArchiveSpec(unittest.TestCase):
-    def test_good(self):
-        @given(
-            TARGET,
-            SHA256_HASH,
-            st.text(),
-            st.lists(BINARY_NAME, min_size=1, unique=True),
-            st.one_of([BINARY_VARIANT, st.just(None)]),
-        )
-        def round_trip(target, hash, url, binaries, variant):
-            crate = None
-            json_object = {
-                "target": target,
-                "binaries": sorted(binaries),
-                "url": url,
-                "hash": hash,
-            }
-            if variant is not None:
-                json_object["variant"] = variant
-            spec = yard.parse_archive_spec(json_object, crate)
-            self.assertEqual(json.loads(spec.to_json()), json_object)
-
-        round_trip()
-
-    def test_bad(self):
-        crate = None
-        for json_object in [
-            {},
-            {
-                "target": "target",
-            },
-            {
-                "target": "target",
-                "binaries": ["binary"],
-                "url": "url",
-            },
-            {
-                "target": "target",
-                "binaries": [],
-                "url": "url",
-                "hash": "0000000000000000000000000000000000000000000000000000000000000000",
-            },
-            {
-                "target": "target",
-                "binaries": ["binary"],
-                "url": "url",
-                "hash": "0000000000000000000000000000000000000000000000000000000000000000x",
-            },
-        ]:
-            with self.assertRaises(yard.Error):
-                yard.parse_archive_spec(json_object, crate)
+                yard.CrateSpec.from_str(raw_spec)
+        self.assertEqual("x@@", str(yard.CrateSpec.from_str("x@@")))
 
 
 class TestCargoRegistry(unittest.TestCase):
